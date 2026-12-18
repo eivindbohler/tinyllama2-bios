@@ -40,7 +40,10 @@
 #define COM1_CLOCK_RATIO_INDEX_OFFSET 0xC5
 #define COM2_CLOCK_INDEX_OFFSET       0xC6
 #define COM2_CLOCK_RATIO_INDEX_OFFSET 0xC7
-// #define ISA_FREQ_INDEX_OFFSET         0xC8
+// #define ISA_FREQ_INDEX_OFFSET         0xC8 (leave unused: old ROMs wrote it)
+#define SOUND_IRQ_INDEX_OFFSET        0xC9
+#define MPU_IRQ_INDEX_OFFSET          0xCA
+#define SD_SPEED_INDEX_OFFSET         0xCB
 
 int exit_now = 0;
 
@@ -107,25 +110,68 @@ const char *com_desc[] = {
 //     "connected peripherals don't support this."
 // };
 
+// IRQ pins of the CS4237B that are actually wired on the board and not
+// used by anything else (12 is the PS/2 mouse, 9 is USB).
+const char sound_irq_title[] = "Sound IRQ";
+const char *sound_irq_values[] = {"Off (UNISOUND)", "IRQ 5 (not routed)", "IRQ 7", "IRQ 11", "IRQ 15"};
+const u8 sound_irq_numbers[] = {0, 5, 7, 11, 15};
+const int sound_irq_values_length = 5;
+void set_sound_irq_value(struct bios_settings *s, int value) { s->sound_irq_index = value; }
+const char *sound_irq_desc[] = {
+    "BIOS sets up the CS4237B: SB 220, DMA 1, WSS 534, OPL 388, MPU 330.",
+    "Use the same IRQ in DOS (SET BLASTER=A220 I7 D1 P330 T4) and Windows.",
+    "IRQ 5 does not reach the CPU on this board. Off = leave it to UNISOUND."
+};
+
+const char mpu_irq_title[] = "MPU-401 IRQ";
+const char *mpu_irq_values[] = {"None", "IRQ 11", "IRQ 15"};
+const u8 mpu_irq_numbers[] = {0, 11, 15};
+const int mpu_irq_values_length = 3;
+void set_mpu_irq_value(struct bios_settings *s, int value) { s->mpu_irq_index = value; }
+const char *mpu_irq_desc[] = {
+    "IRQ for the MPU-401 MIDI port at 330 (mt32-pi). DOS games don't need it;",
+    "the Windows MPU-401 driver does. Must differ from the Sound IRQ.",
+    ""
+};
+
+// Timing register (IDE config 0x40, primary channel) of the internal
+// SD-to-IDE bridge. coreboot leaves it at 0x8000: decode on, compatible
+// (PIO-0, ~3.3 MB/s) timing. 0xA307 is PIIX-style PIO-4 timing (ISP=2,
+// RCT=3, fast timing + IORDY + ATA device 0), as used for the SATA channel.
+const char sd_speed_title[] = "SD Card Speed";
+const char *sd_speed_values[] = {"Compatible", "Fast"};
+const int sd_speed_values_length = 2;
+void set_sd_speed_value(struct bios_settings *s, int value) { s->sd_speed_index = value; }
+const char *sd_speed_desc[] = {
+    "Compatible: slowest IDE timing (PIO-0), always works.",
+    "Fast: PIO-4 timing on the SD channel - several times faster reads.",
+    "If the card is not found or files get corrupted, set Compatible."
+};
+
 const char exit_title[] = "Exit Without Saving?";
 const char *exit_values[] = {"No", "Yes"};
 const int exit_values_length = 2;
 void set_exit_value(struct bios_settings *s, int value) { exit_now = value; }
 
+// Byte 0xBF selects the DDR3 timing set. DMP's reference table
+// (coreboot/src/cpu/dmp/vortex86ex/biosdata_ex.inc) uses 0x07 for DRAM
+// clocks up to 300 MHz, 0x08 for 333 MHz and 0x09 for 350 MHz and above.
+// The 400/466/500 MHz presets used to write 0x07, running the RAM at
+// 350-400 MHz with 300 MHz timings - random hangs/corruption under load.
 const u8 clock_array[7][6] = {
   //{0x3C, 0x37, 0x23, 0x02, 0x1F, 0x07},  //  50/125/100
   {0x48, 0x37, 0x23, 0x02, 0xEF, 0x07},  //  60/150/100
   {0x40, 0x26, 0x23, 0x02, 0x3F, 0x07},  // 100/200/100
   {0x30, 0x03, 0x23, 0x02, 0xDF, 0x07},  // 200/200/100
   {0x48, 0x03, 0x23, 0x02, 0x7F, 0x07},  // 300/300/100
-  {0x80, 0x62, 0x23, 0x02, 0x8F, 0x07},  // 400/400/100
-  {0xA8, 0x53, 0x23, 0x02, 0x3F, 0x07},  // 466/350/100
-  {0x78, 0x52, 0x23, 0x02, 0xDF, 0x07},  // 500/375/100
+  {0x80, 0x62, 0x23, 0x02, 0x8F, 0x09},  // 400/400/100
+  {0xA8, 0x53, 0x23, 0x02, 0x3F, 0x09},  // 466/350/100
+  {0x78, 0x52, 0x23, 0x02, 0xDF, 0x09},  // 500/375/100
   //{0x78, 0x52, 0x04, 0x02, 0xDF, 0x07},  // 500/375/125
 };
 
 int selection = 0;
-const int max_selection = 4;
+const int max_selection = 7;
 
 void reboot(void)
 {
@@ -135,15 +181,27 @@ void reboot(void)
     farcall16big(&br);
 }
 
-void save_settings(struct bios_settings *s)
+static int flash_page_matches(u32 offset, const u8 *data)
 {
     int i;
+    for (i = 0; i < spi_page_size; i++) {
+        if (spi_flash_read_byte(offset + i) != data[i])
+            return 0;
+    }
+    return 1;
+}
+
+// Returns 0 on success (or nothing to do), -1 if the flash could not be
+// written and verified.
+int save_settings(struct bios_settings *s)
+{
+    int i, attempt;
     u8 crossbar[spi_page_size];
     u8 bios_settings[spi_page_size];
 
     if (get_spi_flash_info() == 0) {
-        dprintf(1, "Aborting");
-        return;
+        dprintf(1, "Unknown SPI flash, not saving\n");
+        return -2;  // nothing was erased
     }
     dprintf(1, "Reading crossbar page\n");
     for (i = 0; i < spi_page_size; i++) {
@@ -171,36 +229,67 @@ void save_settings(struct bios_settings *s)
     bios_settings[COM1_CLOCK_RATIO_INDEX_OFFSET] = (u8)s->com1_clock_ratio_index;
     bios_settings[COM2_CLOCK_INDEX_OFFSET]       = (u8)s->com2_clock_index;
     bios_settings[COM2_CLOCK_RATIO_INDEX_OFFSET] = (u8)s->com2_clock_ratio_index;
+    bios_settings[SOUND_IRQ_INDEX_OFFSET]        = (u8)s->sound_irq_index;
+    bios_settings[MPU_IRQ_INDEX_OFFSET]          = (u8)s->mpu_irq_index;
+    bios_settings[SD_SPEED_INDEX_OFFSET]         = (u8)s->sd_speed_index;
     //bios_settings[ISA_FREQ_INDEX_OFFSET]         = (u8)s->isa_freq_index;
 
-    dprintf(1, "Erasing sector\n");
-    spi_flash_erase_sector(spi_sector_offset);
-
-    dprintf(1, "Writing back crossbar page\n");
-    for (i = 0; i < spi_page_size; i++) {
-        spi_flash_write_byte(spi_crossbar_offset + i, crossbar[i]);
+    // The settings share the top flash sector with the crossbar, the PLL
+    // straps and the reset vector, so every erase is a window in which a
+    // power loss bricks the board. Never erase if nothing would change.
+    if (flash_page_matches(spi_bios_settings_offset, bios_settings)) {
+        dprintf(1, "Settings unchanged, not touching flash\n");
+        return 0;
     }
 
-    dprintf(1, "Writing back BIOS settings page\n");
-    for (i = 0; i < spi_page_size; i++) {
-        spi_flash_write_byte(spi_bios_settings_offset + i, bios_settings[i]);
+    for (attempt = 0; attempt < 3; attempt++) {
+        dprintf(1, "Erasing sector\n");
+        spi_flash_erase_sector(spi_sector_offset);
+
+        dprintf(1, "Writing back BIOS settings page\n");
+        for (i = 0; i < spi_page_size; i++) {
+            if (bios_settings[i] != 0xFF)
+                spi_flash_write_byte(spi_bios_settings_offset + i, bios_settings[i]);
+        }
+
+        dprintf(1, "Writing back crossbar page\n");
+        for (i = 0; i < spi_page_size; i++) {
+            if (crossbar[i] != 0xFF)
+                spi_flash_write_byte(spi_crossbar_offset + i, crossbar[i]);
+        }
+
+        if (flash_page_matches(spi_bios_settings_offset, bios_settings)
+            && flash_page_matches(spi_crossbar_offset, crossbar))
+            return 0;
+        dprintf(1, "Flash verify failed, retrying\n");
     }
+    return -1;
+}
+
+static void default_bios_settings(struct bios_settings *s)
+{
+    s->has_changes = 0;
+    s->cpu_freq_index = 3; // 300 MHz
+    s->cache_enabled = 1;
+    s->boot_tune = 1;
+    s->com1_clock_index = 0;
+    s->com1_clock_ratio_index = 0;
+    s->com2_clock_index = 0;
+    s->com2_clock_ratio_index = 0;
+    s->sound_irq_index = 2; // IRQ 7 (IRQ 5's pin is not routed by the crossbar)
+    s->mpu_irq_index = 1;   // IRQ 11
+    s->sd_speed_index = 0;  // Compatible
+    // s->isa_freq_index = 0;
 }
 
 void load_bios_settings(struct bios_settings *s)
 {
     int initialized = (int)spi_flash_read_byte(spi_bios_settings_offset + INITIALIZED_OFFSET) == 1 ? 1 : 0;
     if (!initialized) {
-        s->has_changes = 0;
-        s->cpu_freq_index = 3; // 300 MHz
-        s->cache_enabled = 1;
-        s->boot_tune = 1;
-        s->com1_clock_index = 0;
-        s->com1_clock_ratio_index = 0;
-        s->com2_clock_index = 0;
-        s->com2_clock_ratio_index = 0;
-        // s->isa_freq_index = 0;
-        save_settings(s);
+        // Just use the defaults. They match the straps coreboot is built
+        // with, so there is no reason to erase the boot sector of the flash
+        // on first boot - settings get written when the user saves (F10).
+        default_bios_settings(s);
     } else {
         s->has_changes = 0;
         s->cpu_freq_index = (int)spi_flash_read_byte(spi_bios_settings_offset + CPU_FREQ_INDEX_OFFSET);
@@ -211,7 +300,38 @@ void load_bios_settings(struct bios_settings *s)
         s->com2_clock_index = (int)spi_flash_read_byte(spi_bios_settings_offset + COM2_CLOCK_INDEX_OFFSET);
         s->com2_clock_ratio_index = (int)spi_flash_read_byte(spi_bios_settings_offset + COM2_CLOCK_RATIO_INDEX_OFFSET);
         // s->isa_freq_index = (int)spi_flash_read_byte(spi_bios_settings_offset + ISA_FREQ_INDEX_OFFSET);
+
+        s->sound_irq_index = (int)spi_flash_read_byte(spi_bios_settings_offset + SOUND_IRQ_INDEX_OFFSET);
+        s->mpu_irq_index = (int)spi_flash_read_byte(spi_bios_settings_offset + MPU_IRQ_INDEX_OFFSET);
+        // Settings saved by older ROMs don't have the sound fields (0xFF):
+        // default just those, keep the rest.
+        if (s->sound_irq_index >= sound_irq_values_length)
+            s->sound_irq_index = 2;
+        if (s->mpu_irq_index >= mpu_irq_values_length)
+            s->mpu_irq_index = 1;
+        s->sd_speed_index = (int)spi_flash_read_byte(spi_bios_settings_offset + SD_SPEED_INDEX_OFFSET);
+        if (s->sd_speed_index >= sd_speed_values_length)
+            s->sd_speed_index = 0;
+
+        // Values come straight from flash and are used as array indexes:
+        // reject anything out of range (old layouts, partial writes).
+        if (s->cpu_freq_index < 0 || s->cpu_freq_index >= cpu_freq_values_length
+            || s->cache_enabled < 0 || s->cache_enabled > 1
+            || s->boot_tune < 0 || s->boot_tune >= boot_tune_values_length
+            || s->com1_clock_index > 1 || s->com1_clock_ratio_index > 1
+            || s->com2_clock_index > 1 || s->com2_clock_ratio_index > 1) {
+            dprintf(1, "Invalid BIOS settings in flash, using defaults\n");
+            default_bios_settings(s);
+        }
     }
+}
+
+// Value for the primary-channel half of the IDE timing register (0x40).
+u16 sd_ide_timing(void)
+{
+    struct bios_settings s;
+    load_bios_settings(&s);
+    return s.sd_speed_index ? 0xA307 : 0x8000;
 }
 
 u32 get_current_cpu_freq(void)
@@ -479,9 +599,27 @@ void draw_menu_items(void)
     u16 boot_tune_length = strlen(boot_tune);
     u8 boot_tune_row = 12;
 
+    char sound_irq[cap];
+    snprintf(sound_irq, cap, "%s", sound_irq_title);
+    u16 sound_irq_length = strlen(sound_irq);
+    u8 sound_irq_row = 14;
+
+    char mpu_irq[cap];
+    snprintf(mpu_irq, cap, "%s", mpu_irq_title);
+    u16 mpu_irq_length = strlen(mpu_irq);
+    u8 mpu_irq_row = 15;
+
+    char sd_speed[cap];
+    snprintf(sd_speed, cap, "%s", sd_speed_title);
+    u16 sd_speed_length = strlen(sd_speed);
+    u8 sd_speed_row = 16;
+
     u8 active_color = COLOR(PASSIVE_TEXT, ACTIVE_BACKGROUND);
     u8 passive_color = COLOR(ACTIVE_TEXT, BACKGROUND);
 
+    print_color_string(sound_irq, sound_irq_length, selection == 5 ? active_color : passive_color, sound_irq_row, std_col);
+    print_color_string(mpu_irq, mpu_irq_length, selection == 6 ? active_color : passive_color, mpu_irq_row, std_col);
+    print_color_string(sd_speed, sd_speed_length, selection == 7 ? active_color : passive_color, sd_speed_row, std_col);
     print_color_string(cpu_freq, cpu_freq_length, selection == 0 ? active_color : passive_color, cpu_freq_row, std_col);
     print_color_string(cache, cache_length, selection == 1 ? active_color : passive_color, cache_row, std_col);
     // print_color_string(isa_freq, isa_freq_length, selection == 2 ? active_color : passive_color, isa_freq_row, std_col);
@@ -511,6 +649,15 @@ void draw_menu_items(void)
         case 2:
         case 3:
             desc = com_desc;
+            break;
+        case 5:
+            desc = sound_irq_desc;
+            break;
+        case 6:
+            desc = mpu_irq_desc;
+            break;
+        case 7:
+            desc = sd_speed_desc;
             break;
         case 4:
         default:
@@ -563,6 +710,18 @@ void draw_settings(struct bios_settings *s)
     u16 boot_tune_length = strlen(boot_tune);
     u8 boot_tune_row = 12;
 
+    char sound_irq[cap];
+    snprintf(sound_irq, cap, "%s: %s", sound_irq_title, sound_irq_values[s->sound_irq_index]);
+    print_color_string(sound_irq, strlen(sound_irq), color, 14, std_col);
+
+    char mpu_irq[cap];
+    snprintf(mpu_irq, cap, "%s: %s", mpu_irq_title, mpu_irq_values[s->mpu_irq_index]);
+    print_color_string(mpu_irq, strlen(mpu_irq), color, 15, std_col);
+
+    char sd_speed[cap];
+    snprintf(sd_speed, cap, "%s: %s", sd_speed_title, sd_speed_values[s->sd_speed_index]);
+    print_color_string(sd_speed, strlen(sd_speed), color, 16, std_col);
+
     print_color_string(cpu_freq, cpu_freq_length, color, cpu_freq_row, std_col);
     print_color_string(cache, cache_length, color, cache_row, std_col);
     // print_color_string(isa_freq, isa_freq_length, color, isa_freq_row, std_col);
@@ -584,9 +743,11 @@ void draw_description(int only_clear, const char **description_lines)
     }
 
     for (i = 0; i < 3; i++) {
-        u16 line_length = strlen(description_lines[i]);
+        char line[80];
+        snprintf(line, sizeof(line), "%s", description_lines[i]);
+        u16 line_length = strlen(line);
         u16 line_padding = (80 - line_length) / 2;
-        print_color_string(description_lines[i], line_length, color, 21 + i, line_padding);
+        print_color_string(line, line_length, color, 21 + i, line_padding);
     }
 }
 
@@ -643,7 +804,11 @@ int draw_popup(const char *t, int number, const char **values, int selected_valu
         print_color_char(0xDB, COLOR(BLACK, BLACK), 2);
 
         u8 value_color = i == selected_value ? COLOR(PASSIVE_TEXT, BACKGROUND) : color;
-        print_color_string(values[i], value_lengths[i], value_color, popup_row + 1 + i, popup_col + 3);
+        // Copy to the stack first: with RELOCATE_INIT the literal may live
+        // above 1 MB, out of reach of the real-mode ES:BP pointer.
+        char value[80];
+        snprintf(value, sizeof(value), "%s", values[i]);
+        print_color_string(value, value_lengths[i], value_color, popup_row + 1 + i, popup_col + 3);
     }
 
     set_cursor_position(popup_row + 1 + number, popup_col);
@@ -733,14 +898,41 @@ void change_setting(struct bios_settings *s)
             values = boot_tune_values;
             change_function = &set_boot_tune_value;
             break;
+        case 5:
+            setting_selection = s->sound_irq_index;
+            title = sound_irq_title;
+            number_of_values = sound_irq_values_length;
+            values = sound_irq_values;
+            change_function = &set_sound_irq_value;
+            break;
+        case 6:
+            setting_selection = s->mpu_irq_index;
+            title = mpu_irq_title;
+            number_of_values = mpu_irq_values_length;
+            values = mpu_irq_values;
+            change_function = &set_mpu_irq_value;
+            break;
+        case 7:
+            setting_selection = s->sd_speed_index;
+            title = sd_speed_title;
+            number_of_values = sd_speed_values_length;
+            values = sd_speed_values;
+            change_function = &set_sd_speed_value;
+            break;
         default:
             return;
     }
 
+    int redraw = 1;
     for (;;) {
-        draw_popup(title, number_of_values, values, setting_selection);
+        if (redraw)
+            draw_popup(title, number_of_values, values, setting_selection);
+        redraw = 1;
         int scancode = get_keystroke_full(1000);
-        if (scancode == -1) continue;
+        if (scancode == -1) {
+            redraw = 0;
+            continue;
+        }
         switch (scancode >> 8) {
             case 0x01: // ESC
                 return;
@@ -805,10 +997,24 @@ void bios_setup_loop(struct bios_settings *s)
                   redraw_whole_screen = 1;
                 }
                 break;
-            case 0x44: // F10
-                save_settings(s);
-                reboot();
+            case 0x44: { // F10
+                int saved = save_settings(s);
+                if (saved == 0) {
+                    reboot();
+                } else if (saved == -2) {
+                    const char err[] = " Unknown flash chip - settings NOT saved. ESC to exit. ";
+                    print_color_string(err, sizeof(err) - 1
+                                       , COLOR(WHITE, RED), 24, (80 - (sizeof(err) - 1)) / 2);
+                } else {
+                    // The boot sector of the flash may be half written.
+                    // Rebooting now would brick the board: stay here so
+                    // the user can retry while the data is still in RAM.
+                    const char err[] = " FLASH WRITE FAILED - DO NOT POWER OFF. Press F10 to retry. ";
+                    print_color_string(err, sizeof(err) - 1
+                                       , COLOR(WHITE, RED), 24, (80 - (sizeof(err) - 1)) / 2);
+                }
                 break;
+            }
             case 0x48: // Up
                 if (dec_selection())
                     draw_menu_items();

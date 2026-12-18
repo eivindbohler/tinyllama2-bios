@@ -212,6 +212,9 @@ extern void force_init_8042_for_usb_kbd(void);
 static void
 init_8042_if_usb_kbd(void)
 {
+    if (!CONFIG_USB_KEYBOARD)
+        // Nothing to do - don't serialise all device detection here.
+        return;
     wait_threads();
     if ((!has_ps2_keyboard) && usb_kbd_active())
     {

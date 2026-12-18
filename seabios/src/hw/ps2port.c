@@ -420,8 +420,27 @@ done:
  ****************************************************************/
 
 int has_ps2_keyboard = 0;
+void force_init_8042_for_usb_kbd(void);
+
+static void ps2_keyboard_setup_inner(void *data);
+
+// If the keyboard did not answer (e.g. the CH559 USB->PS/2 adapter came up
+// late), don't leave the port disabled for the whole session: enable it
+// with translation and IRQ 1 so a keyboard that shows up later still works.
 static void
 ps2_keyboard_setup(void *data)
+{
+    ps2_keyboard_setup_inner(data);
+    if (!(GET_LOW(Ps2ctr) & I8042_CTR_KBDINT)
+        && (GET_LOW(Ps2ctr) & I8042_CTR_KBDDIS)) {
+        dprintf(1, "PS2 keyboard init failed, enabling port anyway\n");
+        force_init_8042_for_usb_kbd();
+        ps2_kbd_command(ATKBD_CMD_ENABLE, NULL);
+    }
+}
+
+static void
+ps2_keyboard_setup_inner(void *data)
 {
     /* flush incoming keys */
     int ret = i8042_flush();

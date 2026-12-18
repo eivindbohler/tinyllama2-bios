@@ -13,9 +13,11 @@ OUTPUT_NAME="tinyllama-rev$TINYLLAMA_BOARD_REVISION-$BUILD_DATE"
 CROSSBAR="crossbar-tinyllama-rev$TINYLLAMA_BOARD_REVISION.bin"
 
 BOOTORDER="bootorder-usb-sd"
-BOOT_MENU_WAIT=5000
+BOOT_MENU_WAIT=2500
 SCREEN_AND_DEBUG=0
-#PS2_KEYBOARD_SPINUP=500
+# Retry the PS/2 keyboard reset for up to 1.5 s (the CH559 USB->PS/2
+# adapter can answer late). Runs in a thread: no cost when it answers.
+PS2_KEYBOARD_SPINUP=1500
 
 INCLUDE_VGA_BIOS=vgabios.rom
 #INCLUDE_SGA_BIOS=sgabios.rom

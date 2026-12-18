@@ -423,7 +423,9 @@ interactive_bootmenu(void)
     load_bios_settings(&s);
 
     if (s.cache_enabled == 0) {
-        setcr0(getcr0() | (CR0_CD|CR0_NW));
+        // CD only: CD+NW also stops write-through, leaving memory
+        // incoherent with bus-master DMA if anything stays cached.
+        setcr0(getcr0() | CR0_CD);
         wbinvd();
     }
 
@@ -469,6 +471,12 @@ interactive_bootmenu(void)
         outl(com2cntr, 0x0c04);
     }
 
+    // Configure the on-board CS4237B sound chip (ISA PnP).
+    u8 sound_irq = sound_irq_numbers[s.sound_irq_index];
+    int sound_ok = -1;
+    if (sound_irq)
+        sound_ok = cs4237b_setup(sound_irq, mpu_irq_numbers[s.mpu_irq_index]);
+
     printf("\n");
     printf("CPU: DMP Vortex86EX    ");
     if (cpu_freq < 100) {
@@ -485,6 +493,17 @@ interactive_bootmenu(void)
         printf(" ");
     }
     printf("%lu MB\n", (unsigned long int)ram_size_mb);
+    if (sound_irq) {
+        if (sound_ok == 0) {
+            u8 mpu_irq = mpu_irq_numbers[s.mpu_irq_index];
+            printf("Sound: CS4237B        SET BLASTER=A220 I%d D1 P330 T4", sound_irq);
+            if (mpu_irq && mpu_irq != sound_irq)
+                printf("  (MPU IRQ %d)", mpu_irq);
+            printf("\n");
+        } else {
+            printf("Sound: CS4237B not found / not responding\n");
+        }
+    }
 
     while (get_keystroke(0) >= 0);
 

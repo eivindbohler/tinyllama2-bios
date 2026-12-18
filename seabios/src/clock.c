@@ -265,7 +265,6 @@ handle_1a(struct bregs *regs)
 }
 
 // INT 08h System Timer ISR Entry Point
-u8 int1c_reentry VARLOW = 0;
 void VISIBLE16
 handle_08(void)
 {
@@ -284,26 +283,20 @@ handle_08(void)
 
     // Check for internal events.
     floppy_tick();
-    //usb_check_event();
+    usb_check_event();
+
+    // Chain to user timer tick INT #0x1c, then EOI - in that order, like
+    // every AT BIOS. Sending the EOI first and enabling interrupts here
+    // (as an older USB-keyboard workaround did) lets IRQ0 and other IRQs
+    // nest inside the tick handler. Programs that speed up the PIT (MOD
+    // players, games) then re-enter their own non-reentrant handlers and
+    // overflow their stacks, which hangs the machine.
+    struct bregs br;
+    memset(&br, 0, sizeof(br));
+    br.flags = F_IF;
+    call16_int(0x1c, &br);
 
     pic_eoi1();
-
-    // chain to user timer tick INT #0x1c
-    if (!GET_LOW(int1c_reentry))
-    {
-        SET_LOW(int1c_reentry, 1);
-        //irq_enable();
-        yield();
-        usb_check_event();
-        yield();
-        struct bregs br;
-        memset(&br, 0, sizeof(br));
-        br.flags = F_IF;
-        call16_int(0x1c, &br);
-        SET_LOW(int1c_reentry, 0);
-    }
-
-    //pic_eoi1();
 }
 
 

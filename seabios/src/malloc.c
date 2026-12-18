@@ -452,18 +452,22 @@ u32 LegacyRamSize VARFSEG;
 static void
 calcRamSize(void)
 {
-    u32 rs = 0;
+    // Only count RAM that is contiguous from 1 MB. Taking the end of the
+    // last RAM entry (as upstream does) made INT 15h E801 cover reserved
+    // holes below it - the virtual floppy image and SeaBIOS's ZoneHigh -
+    // which an E801-based memory manager would then hand out as XMS.
+    u32 rs = 1024*1024;
     int i;
-    for (i=e820_count-1; i>=0; i--) {
+    for (i=0; i<e820_count; i++) {
         struct e820entry *en = &e820_list[i];
         u64 end = en->start + en->size;
-        u32 type = en->type;
-        if (end <= 0xffffffff && (type == E820_ACPI || type == E820_RAM)) {
-            rs = end;
+        if (end <= rs)
+            continue;
+        if ((en->type != E820_RAM && en->type != E820_ACPI) || en->start > rs)
             break;
-        }
+        rs = end > 0xffffffff ? 0xffffffff : end;
     }
-    LegacyRamSize = rs >= 1024*1024 ? rs : 1024*1024;
+    LegacyRamSize = rs;
 }
 
 // Update pointers after code relocation.

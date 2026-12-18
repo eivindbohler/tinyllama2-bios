@@ -138,6 +138,16 @@ DECL_SEGFUNCS(SS)
 
 #if MODESEGMENT == 1
 
+// Segment/offset for a flat pointer that also works for buffers in the HMA
+// (1 MB .. 1 MB + 64 KB - 16, e.g. DOS=HIGH disk buffers): ptr >> 4 would
+// not fit in 16 bits and wrap to segment 0 (the IVT/BDA).
+static inline u16 flfar_seg(void *p) {
+    return (u32)p >= 0x100000 ? 0xffff : (u32)p >> 4;
+}
+static inline u32 flfar_off(void *p) {
+    return (u32)p >= 0x100000 ? (u32)p - 0xffff0 : (u32)p & 0xf;
+}
+
 // Definitions when using segmented mode.
 #define GET_FARVAR(seg, var) __GET_FARVAR((seg), (var))
 #define SET_FARVAR(seg, var, val) __SET_FARVAR((seg), (var), (val))
@@ -149,28 +159,28 @@ DECL_SEGFUNCS(SS)
 #define SET_FLATPTR(ptr, val) __SET_FLATPTR((ptr), (val))
 
 static inline void insb_fl(u16 port, void *ptr_fl, u16 count) {
-    SET_SEG(ES, FLATPTR_TO_SEG(ptr_fl));
-    insb(port, (u8*)FLATPTR_TO_OFFSET(ptr_fl), count);
+    SET_SEG(ES, flfar_seg(ptr_fl));
+    insb(port, (u8*)flfar_off(ptr_fl), count);
 }
 static inline void insw_fl(u16 port, void *ptr_fl, u16 count) {
-    SET_SEG(ES, FLATPTR_TO_SEG(ptr_fl));
-    insw(port, (u16*)FLATPTR_TO_OFFSET(ptr_fl), count);
+    SET_SEG(ES, flfar_seg(ptr_fl));
+    insw(port, (u16*)flfar_off(ptr_fl), count);
 }
 static inline void insl_fl(u16 port, void *ptr_fl, u16 count) {
-    SET_SEG(ES, FLATPTR_TO_SEG(ptr_fl));
-    insl(port, (u32*)FLATPTR_TO_OFFSET(ptr_fl), count);
+    SET_SEG(ES, flfar_seg(ptr_fl));
+    insl(port, (u32*)flfar_off(ptr_fl), count);
 }
 static inline void outsb_fl(u16 port, void *ptr_fl, u16 count) {
-    SET_SEG(ES, FLATPTR_TO_SEG(ptr_fl));
-    outsb(port, (u8*)FLATPTR_TO_OFFSET(ptr_fl), count);
+    SET_SEG(ES, flfar_seg(ptr_fl));
+    outsb(port, (u8*)flfar_off(ptr_fl), count);
 }
 static inline void outsw_fl(u16 port, void *ptr_fl, u16 count) {
-    SET_SEG(ES, FLATPTR_TO_SEG(ptr_fl));
-    outsw(port, (u16*)FLATPTR_TO_OFFSET(ptr_fl), count);
+    SET_SEG(ES, flfar_seg(ptr_fl));
+    outsw(port, (u16*)flfar_off(ptr_fl), count);
 }
 static inline void outsl_fl(u16 port, void *ptr_fl, u16 count) {
-    SET_SEG(ES, FLATPTR_TO_SEG(ptr_fl));
-    outsl(port, (u32*)FLATPTR_TO_OFFSET(ptr_fl), count);
+    SET_SEG(ES, flfar_seg(ptr_fl));
+    outsl(port, (u32*)flfar_off(ptr_fl), count);
 }
 
 #else

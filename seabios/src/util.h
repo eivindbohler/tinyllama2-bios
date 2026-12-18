@@ -26,10 +26,19 @@ struct bios_settings {
     int com1_clock_ratio_index; // 0 = 1/16, 1 = 1/8. Only valid when clock_index = 48 MHz
     int com2_clock_index;       // 0 = 1.8432 MHz, 1 = 24 MHz, 2 = 48 MHz
     int com2_clock_ratio_index; // 0 = 1/16, 1 = 1/8. Only valid when clock_index = 48 MHz
+    int sound_irq_index;        // index into sound_irq_numbers (0 = card left unconfigured)
+    int mpu_irq_index;          // index into mpu_irq_numbers (0 = no MPU-401 IRQ)
+    int sd_speed_index;         // 0 = compatible (PIO-0) IDE timing, 1 = fast (PIO-4)
     // int isa_freq_index;         // 0 = 8.33 MHz, 1 = 16.67 MHz
 };
 u32 get_current_cpu_freq(void);
 void load_bios_settings(struct bios_settings *s);
+extern const u8 sound_irq_numbers[];
+extern const u8 mpu_irq_numbers[];
+u16 sd_ide_timing(void);
+
+// hw/cs4237b.c
+int cs4237b_setup(u8 irq, u8 mpu_irq);
 void bios_setup_main(struct bios_settings *s);
 void load_custom_fonts(u8 *font_ptr, u16 ascii_position, u16 count);
 
