@@ -91,27 +91,29 @@ static void speaker_disable(void) {
  */
 static void speaker_tone(u16 freq, unsigned int duration) {
 	speaker_enable(freq);
-	mdelay(duration);
+	// msleep() yields to the device-detection threads (USB, ATA) while
+	// the note plays; a busy-wait here stalled the whole boot.
+	msleep(duration);
 	speaker_disable();
 }
 
 void play_ducks_tune(void) {
   speaker_tone(784, 40); // G5
-  mdelay(40);
+  msleep(40);
   speaker_tone(784, 40); // G5
-  mdelay(40);
+  msleep(40);
   speaker_tone(622, 40); // D#5
-  mdelay(40 + 80);
+  msleep(40 + 80);
   speaker_tone(622, 40); // D#5
-  mdelay(40 + 80);
+  msleep(40 + 80);
   speaker_tone(466, 40); // A#4
-  mdelay(40);
+  msleep(40);
   speaker_tone(466, 40); // A#4
-  mdelay(40);
+  msleep(40);
   speaker_tone(466, 40); // A#4
-  mdelay(40 + 80);
+  msleep(40 + 80);
   speaker_tone(622, 40); // D#5
-  mdelay(40 + 80);
+  msleep(40 + 80);
   speaker_tone(523, 40); // C5
 }
 

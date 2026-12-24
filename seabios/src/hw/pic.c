@@ -89,13 +89,26 @@ pic_isr2_read(void)
 void VISIBLE16
 handle_hwpic1(struct bregs *regs)
 {
-    dprintf(DEBUG_ISR_hwpic1, "handle_hwpic1 irq=%x\n", pic_isr1_read());
+    u8 isr = pic_isr1_read();
+    dprintf(DEBUG_ISR_hwpic1, "handle_hwpic1 irq=%x\n", isr);
+    // A spurious IRQ7 (glitch on the ISA line, common with sound cards on
+    // IRQ7) leaves the in-service register empty. Sending a non-specific
+    // EOI then would retire some *other*, nested interrupt instead.
+    if (!isr)
+        return;
     pic_eoi1();
 }
 
 void VISIBLE16
 handle_hwpic2(struct bregs *regs)
 {
-    dprintf(DEBUG_ISR_hwpic2, "handle_hwpic2 irq=%x\n", pic_isr2_read());
+    u8 isr = pic_isr2_read();
+    dprintf(DEBUG_ISR_hwpic2, "handle_hwpic2 irq=%x\n", isr);
+    if (!isr) {
+        // Spurious IRQ15: the slave did not latch it, but the master saw
+        // IRQ2 and needs its EOI.
+        pic_eoi1();
+        return;
+    }
     pic_eoi2();
 }

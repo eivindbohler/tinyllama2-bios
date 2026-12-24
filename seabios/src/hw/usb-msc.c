@@ -5,6 +5,7 @@
 // This file may be distributed under the terms of the GNU LGPLv3 license.
 
 #include "biosvar.h" // GET_GLOBALFLAT
+#include "vds.h" // vds_lock
 #include "block.h" // DTYPE_USB
 #include "blockcmd.h" // cdb_read
 #include "config.h" // CONFIG_USB_MSC
@@ -61,6 +62,76 @@ usb_msc_send(struct usbdrive_s *udrive_gf, int dir, void *buf, u32 bytes)
     return usb_send_bulk(pipe, dir, buf, bytes);
 }
 
+
+/****************************************************************
+ * Bus-master DMA under EMM386 / Windows 386 enhanced mode
+ ****************************************************************/
+
+// The USB host controller DMAs straight to the buffer address it is given,
+// and INT 13h callers pass a real-mode segment:offset. That only equals the
+// physical address while paging is off. Under EMM386, QEMM or Windows 386
+// enhanced mode the CPU runs in V86 mode with paging, and a buffer in a UMB,
+// the EMS page frame or a DOS box is mapped elsewhere - a disk read would
+// silently overwrite unrelated physical memory. Memory managers provide
+// Virtual DMA Services (INT 4Bh) exactly for this: ask them for the
+// physical address, and fall back to a bounce buffer when the buffer is
+// not physically contiguous.
+
+#define BOUNCE_CHUNK      CDROM_SECTOR_SIZE // 2048: multiple of any maxpacket
+
+static int
+usb_msc_send_bounced(struct usbdrive_s *udrive_gf, int dir
+                     , void *buf_fl, u32 bytes)
+{
+    u8 *bounce_fl = GET_GLOBAL(bounce_buf_fl);
+    if (!bounce_fl)
+        return -1;
+    struct vds_dds dds;
+    int locked = !vds_lock(&dds, bounce_fl, BOUNCE_CHUNK);
+    // The bounce buffer sits in conventional memory, which every memory
+    // manager maps 1:1 - so without VDS its linear address is physical.
+    // (This, and the CBW/CSW/qTDs on SeaBIOS's own stack, rely on
+    // CONFIG_MALLOC_UPPERMEMORY=n keeping BIOS data below 640 KB.)
+    void *phys = locked ? (void*)dds.physaddr : bounce_fl;
+    int ret = 0;
+    while (bytes) {
+        u32 count = bytes > BOUNCE_CHUNK ? BOUNCE_CHUNK : bytes;
+        if (dir == USB_DIR_OUT)
+            memcpy_far(far_seg(bounce_fl), far_off(bounce_fl)
+                       , far_seg(buf_fl), far_off(buf_fl), count);
+        ret = usb_msc_send(udrive_gf, dir, phys, count);
+        if (ret)
+            break;
+        if (dir != USB_DIR_OUT)
+            memcpy_far(far_seg(buf_fl), far_off(buf_fl)
+                       , far_seg(bounce_fl), far_off(bounce_fl), count);
+        buf_fl += count;
+        bytes -= count;
+    }
+    if (locked)
+        vds_unlock(&dds);
+    return ret;
+}
+
+// Transfer the data phase of a command to/from a caller's buffer.
+static int
+usb_msc_send_data(struct usbdrive_s *udrive_gf, int dir
+                  , void *buf_fl, u32 bytes)
+{
+    if (!MODESEGMENT || !in_v86_mode())
+        // Real mode (or 32-bit POST code): linear == physical.
+        return usb_msc_send(udrive_gf, dir, buf_fl, bytes);
+
+    struct vds_dds dds;
+    if (!vds_lock(&dds, buf_fl, bytes)) {
+        // Physically contiguous: DMA directly, no copying.
+        int ret = usb_msc_send(udrive_gf, dir, (void*)dds.physaddr, bytes);
+        vds_unlock(&dds);
+        return ret;
+    }
+    return usb_msc_send_bounced(udrive_gf, dir, buf_fl, bytes);
+}
+
 // Low-level usb command transmit function.
 int
 usb_cmd_data(struct disk_op_s *op, void *cdbcmd, u16 blocksize)
@@ -93,7 +164,7 @@ usb_cmd_data(struct disk_op_s *op, void *cdbcmd, u16 blocksize)
 
     // Transfer data to/from device.
     if (bytes) {
-        ret = usb_msc_send(udrive_gf, cbw.bmCBWFlags, op->buf_fl, bytes);
+        ret = usb_msc_send_data(udrive_gf, cbw.bmCBWFlags, op->buf_fl, bytes);
         if (ret)
             goto fail;
     }
@@ -140,6 +211,9 @@ static int
 usb_msc_lun_setup(struct usb_pipe *inpipe, struct usb_pipe *outpipe,
                   struct usbdevice_s *usbdev, int lun)
 {
+    // Bounce buffer for transfers under memory managers (see above).
+    create_bounce_buf();
+
     // Allocate drive structure.
     struct usbdrive_s *drive = malloc_fseg(sizeof(*drive));
     if (!drive) {

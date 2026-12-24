@@ -256,6 +256,7 @@ __farcall16:
         IRQ_TRAMPOLINE 19
         IRQ_TRAMPOLINE 1c
         IRQ_TRAMPOLINE 4a
+        IRQ_TRAMPOLINE 4b
 
 
 /****************************************************************

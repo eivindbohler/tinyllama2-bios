@@ -25,6 +25,7 @@
 #include <pc80/mc146818rtc.h>
 #include <pc80/keyboard.h>
 #include <string.h>
+#include <delay.h>
 #include "arch/io.h"
 #include "chip.h"
 #include "southbridge.h"
@@ -59,26 +60,49 @@ static const unsigned char irq_to_int_routing[16] = {
 #define SPI1_IRQ_SHIFT 8
 #define MOTOR_IRQ_SHIFT 0
 
-/* in-chip PCI device IRQs(0 for disabled). */
-#define EHCII_IRQ 10
-#define OHCII_IRQ 14
-#define MAC_IRQ 9
+/*
+ * TinyLlama IRQ plan.
+ *
+ * The on-board CS4237B ISA sound chip has its IRQ pins wired to ISA IRQ
+ * 5, 7, 11, 12 and 15. ISA interrupts are edge-triggered, while every IRQ
+ * handed to an in-chip PCI device below is switched to level-triggered in
+ * the ELCR by pci_assign_irqs(). An ISA device cannot work on such a line,
+ * so no PCI device may use 5, 7, 11 or 15 (12 is the PS/2 mouse), nor
+ * 3/4 (COM2/COM1).
+ *
+ *   IRQ 9  : USB OHCI + EHCI (shared, level)
+ *   IRQ 10 : PCI-e x1 slot (Vortex86VGA) + IDE / microSD in native
+ *            mode (shared, level). Not IRQ 14: SeaBIOS unmasks IRQ 14 for
+ *            legacy ATA but never acknowledges the device there, so a
+ *            level-triggered IDE interrupt on 14 could storm.
+ *   IRQ 5, 7, 11, 15 : free, edge-triggered, for the sound card
+ *   IRQ 6, 14 : free
+ *
+ * in-chip PCI device IRQs (0 for disabled).
+ */
+#define EHCII_IRQ 9
+#define OHCII_IRQ 9
+#define MAC_IRQ 0	/* Ethernet MAC is not used on the TinyLlama. */
 
-#define CAN_IRQ 5
-#define HDA_IRQ 7
-#define USBD_IRQ 5
-#define PIDE_IRQ 11
+#define CAN_IRQ 0
+#define HDA_IRQ 0
+#define USBD_IRQ 0	/* USB device controller is not used. */
+#define PIDE_IRQ 10
 
-#define SPI1_IRQ 3
-#define I2C0_IRQ 4
-#define MOTOR_IRQ 6
-#define PCIET_IRQ 4
+#define SPI1_IRQ 0	/* was 3 - collided with COM2 */
+#define I2C0_IRQ 0	/* was 4 - collided with COM1 */
+#define MOTOR_IRQ 0	/* was 6 */
+#define PCIET_IRQ 0	/* was 4 - collided with COM1 */
 
-/* RT0-3 IRQs. */
-#define RT3_IRQ 15
-#define RT2_IRQ 15
-#define RT1_IRQ 15
-#define RT0_IRQ 15
+/* RT0-3 IRQs (PCI-e x1 slot). */
+#define RT3_IRQ 10
+#define RT2_IRQ 10
+#define RT1_IRQ 10
+#define RT0_IRQ 10
+
+/* ELCR (edge/level control) ports. */
+#define ELCR1 0x4d0
+#define ELCR2 0x4d1
 
 /* IDE legacy mode IRQs. */
 #define IDE1_LEGACY_IRQ 14
@@ -150,10 +174,43 @@ static void kbc_wait_system_flag(void)
 	/* wait keyboard controller ready by checking system flag
 	 * (status port bit 2).
 	 */
+	int timeout = 5000;	/* 5000 x 100 us = 500 ms */
+
 	post_code(POST_KBD_CHK_READY);
 	while ((inb(0x64) & 0x4) == 0) {
+		if (--timeout == 0) {
+			printk(BIOS_WARNING, "KBC system flag timeout\n");
+			return;
+		}
+		udelay(100);
 	}
 	post_code(POST_KBD_IS_READY);
+}
+
+/*
+ * Force the ELCR so that only the IRQs actually used by in-chip PCI devices
+ * are level-triggered. Everything else - in particular the ISA sound IRQs
+ * 5/7/11/15 and COM IRQs 3/4 - must be edge-triggered, regardless of what
+ * an earlier stage or a previous warm boot left behind.
+ */
+static void set_elcr(void)
+{
+	const unsigned char level_irqs[] = {
+		EHCII_IRQ, OHCII_IRQ, MAC_IRQ, PIDE_IRQ,
+		RT0_IRQ, RT1_IRQ, RT2_IRQ, RT3_IRQ,
+		CAN_IRQ, HDA_IRQ, USBD_IRQ, SPI1_IRQ, MOTOR_IRQ,
+	};
+	u16 elcr = 0;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(level_irqs); i++) {
+		if (level_irqs[i])
+			elcr |= 1 << level_irqs[i];
+	}
+	/* IRQ 0, 1, 2, 8 and 13 must always be edge-triggered. */
+	elcr &= ~((1 << 0) | (1 << 1) | (1 << 2) | (1 << 8) | (1 << 13));
+	outb(elcr & 0xff, ELCR1);
+	outb(elcr >> 8, ELCR2);
 }
 
 static void pci_routing_fixup(struct device *dev)
@@ -247,7 +304,9 @@ static void pci_routing_fixup(struct device *dev)
 		unsigned char irqs[4] = { USBD_IRQ, 0, 0, 0 };
 		pci_assign_irqs(0, 0xf, irqs);
 	}
+	set_elcr();
 }
+
 
 static void vortex_sb_init(struct device *dev)
 {
@@ -446,6 +505,16 @@ static int get_rtc_update_in_progress(void)
 	return 0;
 }
 
+/* Wait (bounded) for the RTC update-in-progress flag to clear.
+ * An update cycle lasts < 2 ms; with a dead battery or a stopped
+ * oscillator the flag may never clear, so give up after ~10 ms. */
+static void wait_rtc_update_done(void)
+{
+	int timeout = 1000;
+	while (get_rtc_update_in_progress() && --timeout)
+		udelay(10);
+}
+
 static void unsafe_read_cmos_rtc(u8 rtc[7])
 {
 	rtc[0] = cmos_read(RTC_CLK_ALTCENTURY);
@@ -461,14 +530,15 @@ static void read_cmos_rtc(u8 rtc[7])
 {
 	/* Read RTC twice and check update-in-progress flag, to make
 	 * sure RTC is correct */
-	u8 rtc_old[7], rtc_new[7];
-	while (get_rtc_update_in_progress()) ;
-	unsafe_read_cmos_rtc(rtc_new);
+	u8 rtc_old[7];
+	int tries = 5;
+	wait_rtc_update_done();
+	unsafe_read_cmos_rtc(rtc);
 	do {
-		memcpy(rtc_old, rtc_new, 7);
-		while (get_rtc_update_in_progress()) ;
-		unsafe_read_cmos_rtc(rtc_new);
-	} while (memcmp(rtc_new, rtc_old, 7) != 0);
+		memcpy(rtc_old, rtc, 7);
+		wait_rtc_update_done();
+		unsafe_read_cmos_rtc(rtc);
+	} while (memcmp(rtc, rtc_old, 7) != 0 && --tries);
 }
 
 /*
@@ -491,15 +561,30 @@ static void fix_cmos_rtc_time(void)
 	u8 rtc[7];
 	read_cmos_rtc(rtc);
 
-	/* Convert RTC from BCD format to binary. */
+	/* Only validate the common BCD format; in binary mode bcd2dec()
+	 * would reject perfectly good values. */
+	u8 reg_b = cmos_read(RTC_REG_B);
+	if (reg_b & 0x04)
+		return;
+
+	/* Convert RTC from BCD format to binary. In 12-hour mode bit 7 of
+	 * the hour is the PM flag and hours run 1-12. */
 	u8 bin_rtc[7];
 	int i;
-	for (i = 0; i < 8; i++) {
+	int hour_max = 23;
+	if (!(reg_b & 0x02)) {
+		rtc[4] &= 0x7f;
+		hour_max = 12;
+	}
+	for (i = 0; i < 7; i++) {
 		bin_rtc[i] = bcd2dec(rtc[i]);
 	}
 
-	/* If RTC date is invalid, fix it. */
-	if (bin_rtc[0] > 99 || bin_rtc[1] > 99 || bin_rtc[2] > 12 || bin_rtc[3] > 31) {
+	/* If RTC date/time is invalid, fix it. */
+	if (bin_rtc[0] > 99 || bin_rtc[1] > 99 ||
+	    bin_rtc[2] == 0 || bin_rtc[2] > 12 ||
+	    bin_rtc[3] == 0 || bin_rtc[3] > 31 ||
+	    bin_rtc[4] > hour_max || bin_rtc[5] > 59 || bin_rtc[6] > 59) {
 		/* Set PC compatible timing mode. */
 		cmos_write(0x26, RTC_REG_A);
 		cmos_write(0x02, RTC_REG_B);
@@ -576,6 +661,8 @@ static void southbridge_init_func1(struct device *dev)
 		unsigned char irqs[4] = { MOTOR_IRQ, SPI1_IRQ, 0, 0 };
 		pci_assign_irqs(0, 0x10, irqs);
 	}
+	/* Function 1 may run after function 0: re-assert the trigger modes. */
+	set_elcr();
 }
 
 static void southbridge_init(struct device *dev)

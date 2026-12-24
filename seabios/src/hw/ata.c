@@ -7,6 +7,7 @@
 
 #include "ata.h" // ATA_CB_STAT
 #include "biosvar.h" // GET_GLOBALFLAT
+#include "vds.h" // vds_lock
 #include "block.h" // struct drive_s
 #include "blockcmd.h" // CDB_CMD_READ_10
 #include "byteorder.h" // be16_to_cpu
@@ -354,13 +355,13 @@ struct sff_dma_prd {
 };
 
 // Check if DMA available and setup transfer if so.
+// dest: physical address of the caller's buffer (see ata_readwrite).
 static int
-ata_try_dma(struct disk_op_s *op, int iswrite, int blocksize)
+ata_try_dma(struct disk_op_s *op, int iswrite, int blocksize, u32 dest)
 {
     ASSERT16();
     if (! CONFIG_ATA_DMA)
         return -1;
-    u32 dest = (u32)op->buf_fl;
     if (dest & 1)
         // Need minimum alignment of 1.
         return -1;
@@ -507,7 +508,20 @@ ata_readwrite(struct disk_op_s *op, int iswrite)
 {
     u64 lba = op->lba;
 
-    int usepio = ata_try_dma(op, iswrite, DISK_SECTOR_SIZE);
+    // Bus-master DMA needs the physical address of the buffer. In real mode
+    // that is the linear address; under EMM386/QEMM/Windows (V86 mode) ask
+    // the memory manager via VDS, and fall back to PIO if it can't map the
+    // buffer contiguously.
+    struct vds_dds dds;
+    int locked = 0, usepio = -1;
+    if (CONFIG_ATA_DMA) {
+        if (!in_v86_mode()) {
+            usepio = ata_try_dma(op, iswrite, DISK_SECTOR_SIZE, (u32)op->buf_fl);
+        } else if (!vds_lock(&dds, op->buf_fl, op->count * DISK_SECTOR_SIZE)) {
+            locked = 1;
+            usepio = ata_try_dma(op, iswrite, DISK_SECTOR_SIZE, dds.physaddr);
+        }
+    }
 
     struct ata_pio_command cmd;
     memset(&cmd, 0, sizeof(cmd));
@@ -545,6 +559,8 @@ ata_readwrite(struct disk_op_s *op, int iswrite)
         ret = ata_pio_cmd_data(op, iswrite, &cmd);
     else
         ret = ata_dma_cmd_data(op, &cmd);
+    if (locked)
+        vds_unlock(&dds);
     if (ret)
         return DISK_RET_EBADTRACK;
     return DISK_RET_SUCCESS;
@@ -943,6 +959,19 @@ init_pciata(struct pci_device *pci, u8 prog_if)
 {
     pci->have_driver = 1;
     u16 bdf = pci->bdf;
+    if (CONFIG_COREBOOT && pci->vendor == 0x17f3
+        && (pci->device == 0x1011 || pci->device == 0x1012)) {
+        // (Not 0x1010: on that older part reg 0x40 is IOCFG, not timing.)
+        // Vortex86EX: the primary channel is the internal SD bridge. Apply
+        // the "SD Card Speed" setup option to its timing register (only
+        // the low word - leave the secondary/SATA channel as coreboot set
+        // it).
+        u16 timing = sd_ide_timing();
+        if (pci_config_readw(bdf, 0x40) & 0x8000) {
+            pci_config_writew(bdf, 0x40, timing);
+            dprintf(1, "Vortex86EX SD IDE timing = %04x\n", timing);
+        }
+    }
     u8 pciirq = pci_config_readb(bdf, PCI_INTERRUPT_LINE);
     int master = 0;
     if (CONFIG_ATA_DMA && prog_if & 0x80) {

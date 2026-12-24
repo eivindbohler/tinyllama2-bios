@@ -150,7 +150,7 @@ handle_1603(struct bregs *regs)
     // only handle setting typematic rate/delay for now (AL=05)
     if (regs->al != 0x05) return;
 
-    u8 param = ((regs->bh & 0x03) << 5) | (regs->bl & 0x05);
+    u8 param = ((regs->bh & 0x03) << 5) | (regs->bl & 0x1f);
     kbd_command(ATKBD_CMD_SETRATEDELAY, &param);
 }
 
